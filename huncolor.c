@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <wctype.h>
+#include <wchar.h>
+#include <locale.h>
 #include <sys/stat.h>
 
 #include <hunspell.h>
@@ -13,7 +16,7 @@ const char *dic_path = "/usr/share/hunspell/en_US.dic";
 #define START "\033[1m"
 #define STOP "\033[22m"
 
-#define SMALLBUF 80
+#define SMALLBUF 256
 
 struct state {
 	Hunhandle *hunhandle;
@@ -30,12 +33,12 @@ struct state {
 	char word[SMALLBUF];
 	int resetlen;
 	char reset[SMALLBUF];
+	mbstate_t mbs;
 };
 
 static int check_word(struct state *st)
 {
-	// We're not doing German of Finnish...
-	if (st->wordlen == SMALLBUF)
+	if (st->wordlen >= SMALLBUF)
 		return 1;
 	st->word[st->wordlen] = 0;
 	return Hunspell_spell(st->hunhandle, st->word);
@@ -66,101 +69,134 @@ static void remember_escape(struct state *st)
 	memcpy(st->reset, st->escape, st->esclen);
 }
 
-// Print a single line, colorizing unrecognized words
-//
-// This is incredibly stupid, and only handles plain
-// US-ASCII text.
+// Print a single line, colorizing unrecognized words with full UTF-8 support
 static void process(struct state *st, const char *buf, size_t len)
 {
 	const char *last = buf;
 
-	for ( ; len > 0 ; len--, buf++) {
-		unsigned char c = *buf;
-		switch (c) {
-		case 128 ... 255:
-		case 'A' ... 'Z':
-		case 'a' ... 'z':
+	while (len > 0) {
+		wchar_t wc;
+		size_t bytes = mbrtowc(&wc, buf, len, &st->mbs);
+
+		if (bytes == (size_t)-1) {
+			// Invalid byte sequence - reset state and consume 1 byte
+			memset(&st->mbs, 0, sizeof(st->mbs));
+			bytes = 1;
+			wc = (unsigned char)*buf;
+		} else if (bytes == (size_t)-2) {
+			// Incomplete multi-byte sequence at buffer boundary
+			break;
+		} else if (bytes == 0) {
+			// NULL character
+			bytes = 1;
+			wc = 0;
+		}
+
+		unsigned char c = (unsigned char)*buf;
+
+		if (iswalpha(wc)) {
 			switch (st->state) {
 			case Word:
-				if (st->wordlen == SMALLBUF) {
-					write(1, st->word, SMALLBUF);
+				if (st->wordlen + bytes >= SMALLBUF) {
+					write(1, st->word, st->wordlen);
 					st->state = NotAWord;
+					buf += bytes;
+					len -= bytes;
 					continue;
 				}
-				st->word[st->wordlen++] = c;
+				memcpy(st->word + st->wordlen, buf, bytes);
+				st->wordlen += bytes;
+				buf += bytes;
+				len -= bytes;
 				continue;
 			case NotAWord:
+				buf += bytes;
+				len -= bytes;
 				continue;
 			case Escape:
 				handle_escape(st, c);
 				if (c == 'm')
 					remember_escape(st);
 				st->state = Noise;
+				buf += bytes;
+				len -= bytes;
 				continue;
 			default:
 				if (last < buf)
-					write(1, last, buf-last);
+					write(1, last, buf - last);
 				st->state = Word;
-				st->wordlen = 1;
-				st->word[0] = c;
+				st->wordlen = bytes;
+				memcpy(st->word, buf, bytes);
+				buf += bytes;
+				len -= bytes;
 				continue;
 			}
+		}
 
-		// Mixed letters and numbers / underscores are C identifiers
-		case '0' ... '9':
-		case '_':
+		if (iswalnum(wc) || wc == L'_') {
 			switch (st->state) {
 			case Escape:
 				handle_escape(st, c);
+				buf += bytes;
+				len -= bytes;
 				continue;
 			case Word:
 				write(1, st->word, st->wordlen);
 				last = buf;
 				st->state = NotAWord;
+				buf += bytes;
+				len -= bytes;
 				continue;
 			default:
 				st->state = NotAWord;
-				continue;
-			}
-
-		// Special case
-		case '\'':
-			if (st->state == Word && len > 1 && isalpha(buf[1]) && st->wordlen < SMALLBUF) {
-				st->word[st->wordlen++] = c;
-				continue;
-			}
-			/* fallthrough */
-		default:
-			switch (st->state) {
-			case Escape:
-				handle_escape(st, c);
-				continue;
-			case Word:
-				check_and_print(st);
-				last = buf;
-				break;
-			default:
-				break;
-			}
-			switch (c) {
-			case '\n':
-				st->state = Newline;
-				continue;
-			case '\033':
-				st->state = Escape;
-				st->esclen = 1;
-				st->escape[0] = '\033';
-				continue;
-			default:
-				st->state = Noise;
+				buf += bytes;
+				len -= bytes;
 				continue;
 			}
 		}
+
+		// Single-byte special cases & delimiters
+		if (c == '\'' && st->state == Word && len > 1 && iswalpha((unsigned char)buf[1])) {
+			if (st->wordlen < SMALLBUF) {
+				st->word[st->wordlen++] = c;
+				buf++;
+				len--;
+				continue;
+			}
+		}
+
+		switch (st->state) {
+		case Escape:
+			handle_escape(st, c);
+			break;
+		case Word:
+			check_and_print(st);
+			last = buf;
+			break;
+		default:
+			break;
+		}
+
+		switch (c) {
+		case '\n':
+			st->state = Newline;
+			break;
+		case '\033':
+			st->state = Escape;
+			st->esclen = 1;
+			st->escape[0] = '\033';
+			break;
+		default:
+			st->state = Noise;
+			break;
+		}
+
+		buf += bytes;
+		len -= bytes;
 	}
 
-	// We always flush the buffer at at the end
 	if (st->state != Word && last < buf)
-		write(1, last, buf-last);
+		write(1, last, buf - last);
 }
 
 static void exec_less(char **argv)
@@ -181,6 +217,8 @@ static void local_dictionary(Hunhandle *handle, const char *filename)
 
 int main(int argc, char **argv)
 {
+	setlocale(LC_ALL, "");
+
 	int fd[2];
 	char buf[BUFSIZE];
 
@@ -192,7 +230,6 @@ int main(int argc, char **argv)
 	if (!hunhandle || pipe(fd))
 		exec_less(argv);
 
-	// Add local dictionaries from cwd and $HOME
 	local_dictionary(hunhandle, ".dictionary");
 	char *home = getenv("HOME");
 	if (home) {
@@ -225,9 +262,6 @@ int main(int argc, char **argv)
 		process(&state, buf, len);
 	}
 
-	// process() flushes the input buffer at the
-	// end, but will leave any partial words for
-	// the next iteration. Deal with that here.
 	if (state.state == Word)
 		check_and_print(&state);
 
